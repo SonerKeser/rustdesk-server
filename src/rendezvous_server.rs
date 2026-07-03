@@ -1489,6 +1489,8 @@ fn panel_get_acl() -> Option<PanelIpAcl> {
 
 // true = izin. ACL yok / enabled=false -> daima izin (stok davranis, guvenli varsayilan).
 fn panel_ip_allowed(ip: &str) -> bool {
+    // IPv4-mapped IPv6 (::ffff:1.2.3.4) -> 1.2.3.4 : hbbs cift-yigin IPv6 dinledigi icin sart.
+    let ip = ip.strip_prefix("::ffff:").unwrap_or(ip);
     let acl = match panel_get_acl() {
         Some(a) if a.enabled => a,
         _ => return true,
