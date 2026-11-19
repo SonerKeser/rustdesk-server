@@ -1,0 +1,42 @@
+name: Panel hbbs Windows ikilileri
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'libs/**'
+      - 'Cargo.toml'
+      - '.github/workflows/panel-hbbs-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: hbbs/hbbr derle
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin hbbs --bin hbbr
+
+      - name: Paketle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\hbbs.exe, target\x86_64-pc-windows-msvc\release\hbbr.exe out\
+          Get-FileHash out\*.exe -Algorithm SHA256 | ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } | Set-Content out\SHA256SUMS -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hbbs-windows-x64
+          path: out/
+          retention-days: 30
