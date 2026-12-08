@@ -14,14 +14,53 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: windows-2022
+  # Linux üzerinde Windows için çapraz derleme: proc-macro'lar Linux'ta çalışır.
+  # (GitHub Windows makinesinde sqlx-macros DLL'i "os error 1114" ile yüklenemiyor.)
+  gnu:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      # Sabit sürüm: 1.100.1 ile sqlx-macros DLL yüklemesi (os error 1114) düştü.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-pc-windows-gnu
+
+      - name: mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - name: hbbs/hbbr derle
+        run: cargo build --release --target x86_64-pc-windows-gnu --bin hbbs --bin hbbr
+
+      - name: Paketle ve DLL bağımlılıklarını denetle
+        run: |
+          mkdir -p out
+          cp target/x86_64-pc-windows-gnu/release/hbbs.exe target/x86_64-pc-windows-gnu/release/hbbr.exe out/
+          for f in out/*.exe; do
+            echo "== $f"
+            x86_64-w64-mingw32-objdump -p "$f" | grep "DLL Name" | sort -u
+          done
+          # Sistemde olmayan mingw çalışma zamanı DLL'i istenmemeli
+          if x86_64-w64-mingw32-objdump -p out/*.exe | grep -iE "DLL Name: (libgcc|libwinpthread|libstdc)"; then
+            echo "mingw calisma zamani DLL'i gerekiyor"; exit 1
+          fi
+          (cd out && sha256sum *.exe > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hbbs-windows-x64-gnu
+          path: out/
+          retention-days: 30
+
+  msvc:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
