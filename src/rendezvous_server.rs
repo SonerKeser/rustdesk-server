@@ -16,7 +16,7 @@ use hbb_common::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
-    tcp::FramedStream,
+    tcp::{Encrypt, FramedStream},
     timeout,
     tokio::{
         self,
@@ -31,7 +31,7 @@ use hbb_common::{
     AddrMangle, ResultType,
 };
 use ipnetwork::Ipv4Network;
-use sodiumoxide::crypto::sign;
+use sodiumoxide::crypto::{box_, sign};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -51,7 +51,8 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    /// Giden mesajlar, istemciyle anahtar değişimi yapıldıysa şifrelenir.
+    TcpStream(TcpStreamSink, Option<Encrypt>),
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -147,6 +148,9 @@ struct Inner {
     mask: Option<Ipv4Network>,
     local_ip: String,
     sk: Option<sign::SecretKey>,
+    // Güvenli TCP: istemci bu genel anahtarı sunucu imzasıyla doğrular, ortak anahtarı onunla kutular.
+    secure_tcp_pk: box_::PublicKey,
+    secure_tcp_sk: box_::SecretKey,
 }
 
 #[derive(Clone)]
@@ -205,6 +209,7 @@ impl RendezvousServer {
                     .unwrap_or_default(),
             )
         };
+        let (secure_tcp_pk, secure_tcp_sk) = box_::gen_keypair();
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             pm,
@@ -219,6 +224,8 @@ impl RendezvousServer {
                 sk,
                 mask,
                 local_ip,
+                secure_tcp_pk,
+                secure_tcp_sk,
             }),
         };
         log::info!("mask: {:?}", rs.inner.mask);
@@ -941,7 +948,11 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
+                    Sink::TcpStream(s, enc) => {
+                        let bytes = match enc.as_mut() {
+                            Some(enc) => enc.enc(&bytes),
+                            None => bytes,
+                        };
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
                     Sink::Ws(ws) => {
@@ -1265,6 +1276,29 @@ impl RendezvousServer {
         });
     }
 
+    /// Güvenli TCP 1. aşama: geçici kutu genel anahtarını sunucu imzasıyla gönderir.
+    /// Sunucu anahtarı yoksa false döner ve bağlantı şifresiz sürer.
+    async fn send_key_exchange_phase1(&self, sink: &mut Option<Sink>) -> bool {
+        let Some(sk) = self.inner.sk.as_ref() else {
+            return false;
+        };
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_key_exchange(KeyExchange {
+            keys: vec![Bytes::from(sign::sign(&self.inner.secure_tcp_pk.0, sk))],
+            ..Default::default()
+        });
+        Self::send_to_sink(sink, msg_out).await;
+        true
+    }
+
+    /// Güvenli TCP 2. aşama: istemcinin geçici genel anahtarı ve kutuladığı ortak anahtar.
+    fn key_exchange_phase2(&self, ex: &KeyExchange) -> ResultType<sodiumoxide::crypto::secretbox::Key> {
+        if ex.keys.len() != 2 {
+            bail!("invalid key exchange message: {} keys", ex.keys.len());
+        }
+        Encrypt::decode(&ex.keys[1], &ex.keys[0], &self.inner.secure_tcp_sk)
+    }
+
     /// Processes rendezvous messages on an accepted TCP or WebSocket connection.
     #[inline]
     async fn handle_listener_inner(
@@ -1322,8 +1356,37 @@ impl RendezvousServer {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
             let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            sink = Some(Sink::TcpStream(a, None));
+            // Hesaba giriş yapmış istemci, oturum belirtecini korumak için önce bu anahtarı bekler.
+            // Diğer istemciler KeyExchange mesajını atlar (get_next_nonkeyexchange_msg).
+            let anahtar_degisimi = !key.is_empty() && self.send_key_exchange_phase1(&mut sink).await;
+            let mut cozucu: Option<Encrypt> = None;
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                if let Some(cozucu) = cozucu.as_mut() {
+                    if let Err(err) = cozucu.dec(&mut bytes) {
+                        log::warn!("Decrypt failed on secured tcp from {:?}: {}", addr, err);
+                        break;
+                    }
+                } else if anahtar_degisimi {
+                    if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+                        if let Some(rendezvous_message::Union::KeyExchange(ex)) = msg_in.union {
+                            match self.key_exchange_phase2(&ex) {
+                                Ok(k) => {
+                                    if let Some(Sink::TcpStream(_, enc)) = sink.as_mut() {
+                                        *enc = Some(Encrypt::new(k.clone()));
+                                    }
+                                    cozucu = Some(Encrypt::new(k));
+                                    log::debug!("Tcp connection from {:?} secured", addr);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    log::warn!("Key exchange with {:?} failed: {}", addr, err);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
